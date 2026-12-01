@@ -715,6 +715,38 @@ export async function migrateOrderItemsExternalColumn() {
   }
 }
 
+export async function migrateCustomerVouchersTable() {
+  if (isMySQL) {
+    await execute(`
+      CREATE TABLE IF NOT EXISTS customer_vouchers (
+        id VARCHAR(36) PRIMARY KEY,
+        customer_id VARCHAR(36) NULL,
+        customer_name VARCHAR(255) NOT NULL DEFAULT '',
+        customer_phone VARCHAR(50) DEFAULT '',
+        voucher_type VARCHAR(20) NOT NULL,
+        amount DECIMAL(12,2) NOT NULL,
+        note VARCHAR(500) DEFAULT '',
+        voucher_date VARCHAR(10) NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+  } else if (sqlite) {
+    sqlite.exec(`
+      CREATE TABLE IF NOT EXISTS customer_vouchers (
+        id TEXT PRIMARY KEY,
+        customer_id TEXT,
+        customer_name TEXT NOT NULL DEFAULT '',
+        customer_phone TEXT DEFAULT '',
+        voucher_type TEXT NOT NULL CHECK(voucher_type IN ('disbursement', 'receipt')),
+        amount REAL NOT NULL,
+        note TEXT DEFAULT '',
+        voucher_date TEXT,
+        created_at TEXT DEFAULT (datetime('now'))
+      )
+    `);
+  }
+}
+
 export async function migrateFinanceVouchersTable() {
   if (isMySQL) {
     await execute(`

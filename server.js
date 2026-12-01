@@ -32,6 +32,7 @@ import {
   migrateOrderItemsInvoiceAmount,
   migrateOrderItemsExternalColumn,
   migrateFinanceVouchersTable,
+  migrateCustomerVouchersTable,
   migrateFinanceInvoicePostingsTable,
   migrateFinanceInvoiceOrdersCountColumn,
   migrateFinanceInvoiceSalesDateColumn,
@@ -1211,7 +1212,19 @@ app.get('/api/reports/credit-transfer', async (req, res) => {
 
 app.get('/api/reports/account-statement', async (req, res) => {
   try {
-    const { period = 'month', date, from, to, captain_id, store_id, mode, include_opening } = req.query;
+    const {
+      period = 'month',
+      date,
+      from,
+      to,
+      captain_id,
+      store_id,
+      customer_id,
+      customer_name,
+      customer_phone,
+      mode,
+      include_opening,
+    } = req.query;
     const options = {
       period,
       date,
@@ -1223,10 +1236,60 @@ app.get('/api/reports/account-statement', async (req, res) => {
     if (store_id) {
       return res.json(await finance.getStoreAccountStatement({ ...options, store_id }));
     }
+    if (customer_id || customer_name) {
+      return res.json(await finance.getCustomerAccountStatement({
+        ...options,
+        customer_id,
+        customer_name,
+        customer_phone,
+      }));
+    }
     if (captain_id) {
       return res.json(await finance.getCaptainAccountStatement({ ...options, captain_id }));
     }
-    return res.status(400).json({ error: 'الكابتن أو المحل مطلوب' });
+    return res.status(400).json({ error: 'الكابتن أو المحل أو العميل مطلوب' });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/api/reports/credit-customers', async (req, res) => {
+  try {
+    res.json(await finance.searchCreditCustomers(req.query.q || ''));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/api/finance/customer-vouchers', async (req, res) => {
+  try {
+    res.json(await finance.listCustomerVouchers(req.query));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/finance/customer-vouchers', async (req, res) => {
+  try {
+    const voucher = await finance.createCustomerVoucher(req.body || {});
+    res.status(201).json(voucher);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.put('/api/finance/customer-vouchers/:id', async (req, res) => {
+  try {
+    res.json(await finance.updateCustomerVoucher(req.params.id, req.body || {}));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/finance/customer-vouchers/:id', async (req, res) => {
+  try {
+    await finance.deleteCustomerVoucher(req.params.id);
+    res.json({ ok: true });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -1825,6 +1888,11 @@ app.get('/api/health', (_, res) => res.json({ status: 'ok', days: DAYS, db: getD
 
 async function start() {
   await initDb();
+  try {
+    await migrateCustomerVouchersTable();
+  } catch (err) {
+    console.warn('⚠️ customer_vouchers migrate skipped:', err.message);
+  }
   await seedIfEmpty();
 
   app.listen(PORT, '0.0.0.0', () => {

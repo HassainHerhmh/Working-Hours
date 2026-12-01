@@ -1,5 +1,5 @@
 import { v4 as uuid } from 'uuid';
-import { queryAll, queryOne, execute, isMySQL } from './database.js';
+import { queryAll, queryOne, execute, isMySQL, migrateCustomerVouchersTable } from './database.js';
 import { getDateRange, yemenDateKey } from './attendance.service.js';
 import { itemStorePricing, summarizeOrderPricing, orderTransfersDebtsAmount as pricingTransfersDebts, num as pricingNum, pickDiscountsForDate } from './orderPricing.js';
 import { getAllDiscountsCached } from './discounts.service.js';
@@ -2217,4 +2217,416 @@ export async function getCreditTransferReport({
     rows,
     summary,
   };
+}
+
+async function ensureCustomerVouchersTable() {
+  try {
+    await migrateCustomerVouchersTable();
+  } catch (err) {
+    console.warn('⚠️ customer_vouchers:', err.message);
+  }
+}
+
+function customerIdentity({ customer_id, customer_name, customer_phone, id, name, phone } = {}) {
+  return {
+    id: String(customer_id || id || '').trim(),
+    name: String(customer_name || name || '').trim(),
+    phone: String(customer_phone || phone || '').trim(),
+  };
+}
+
+function customerOrdersMatch(identity) {
+  if (identity.id) {
+    return {
+      sql: '(o.customer_id = ? OR ((o.customer_id IS NULL OR o.customer_id = \'\') AND o.customer_name = ?))',
+      params: [identity.id, identity.name],
+    };
+  }
+  if (!identity.name) throw new Error('العميل مطلوب');
+  if (identity.phone) {
+    return {
+      sql: '((o.customer_id IS NULL OR o.customer_id = \'\') AND o.customer_name = ? AND (o.customer_phone = ? OR o.customer_phone IS NULL OR o.customer_phone = \'\'))',
+      params: [identity.name, identity.phone],
+    };
+  }
+  return {
+    sql: '((o.customer_id IS NULL OR o.customer_id = \'\') AND o.customer_name = ?)',
+    params: [identity.name],
+  };
+}
+
+function customerVouchersMatch(identity) {
+  if (identity.id) {
+    return {
+      sql: '(customer_id = ? OR ((customer_id IS NULL OR customer_id = \'\') AND customer_name = ?))',
+      params: [identity.id, identity.name],
+    };
+  }
+  if (!identity.name) throw new Error('العميل مطلوب');
+  if (identity.phone) {
+    return {
+      sql: '((customer_id IS NULL OR customer_id = \'\') AND customer_name = ? AND (customer_phone = ? OR customer_phone IS NULL OR customer_phone = \'\'))',
+      params: [identity.name, identity.phone],
+    };
+  }
+  return {
+    sql: '((customer_id IS NULL OR customer_id = \'\') AND customer_name = ?)',
+    params: [identity.name],
+  };
+}
+
+async function resolveCustomerIdentity(payload = {}) {
+  const identity = customerIdentity(payload);
+  if (identity.id) {
+    const row = await queryOne('SELECT id, name, phone FROM customers WHERE id = ?', [identity.id]);
+    if (row) {
+      return { id: row.id, name: row.name || identity.name, phone: row.phone || identity.phone };
+    }
+  }
+  if (!identity.name) throw new Error('العميل مطلوب');
+  return identity;
+}
+
+export async function searchCreditCustomers(q = '') {
+  const term = `%${String(q || '').trim()}%`;
+  const hasQ = String(q || '').trim() !== '';
+
+  const orderRows = await queryAll(
+    `SELECT
+        COALESCE(NULLIF(c.id, ''), NULLIF(o.customer_id, ''), '') AS id,
+        COALESCE(NULLIF(c.name, ''), o.customer_name, '') AS name,
+        MAX(COALESCE(NULLIF(c.phone, ''), o.customer_phone, '')) AS phone,
+        COUNT(o.id) AS orders_count,
+        SUM(CASE WHEN o.payment_type = 'credit' THEN 1 ELSE 0 END) AS credit_count,
+        SUM(CASE WHEN o.payment_type = 'transfer' THEN 1 ELSE 0 END) AS transfer_count
+     FROM \`orders\` o
+     LEFT JOIN customers c ON c.id = o.customer_id
+     WHERE o.payment_type IN ('credit', 'transfer')
+       AND o.status != 'cancelled'
+       AND (? = 0 OR COALESCE(c.name, o.customer_name, '') LIKE ? OR COALESCE(c.phone, o.customer_phone, '') LIKE ?)
+     GROUP BY COALESCE(NULLIF(c.id, ''), NULLIF(o.customer_id, ''), ''),
+              COALESCE(NULLIF(c.name, ''), o.customer_name, '')
+     ORDER BY orders_count DESC, name ASC
+     LIMIT 80`,
+    [hasQ ? 1 : 0, term, term]
+  );
+
+  await ensureCustomerVouchersTable();
+  let voucherRows = [];
+  try {
+    voucherRows = await queryAll(
+      `SELECT
+          COALESCE(NULLIF(customer_id, ''), '') AS id,
+          customer_name AS name,
+          MAX(COALESCE(customer_phone, '')) AS phone,
+          0 AS orders_count,
+          0 AS credit_count,
+          0 AS transfer_count
+       FROM customer_vouchers
+       WHERE (? = 0 OR customer_name LIKE ? OR customer_phone LIKE ?)
+       GROUP BY COALESCE(NULLIF(customer_id, ''), customer_name), customer_name
+       LIMIT 40`,
+      [hasQ ? 1 : 0, term, term]
+    );
+  } catch {
+    voucherRows = [];
+  }
+
+  const seen = new Set();
+  const out = [];
+  for (const row of [...orderRows, ...voucherRows]) {
+    const name = String(row.name || '').trim();
+    if (!name) continue;
+    const key = `${row.id || ''}|${name}|${row.phone || ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      id: row.id || '',
+      name,
+      phone: row.phone || '',
+      orders_count: Number(row.orders_count || 0),
+      credit_count: Number(row.credit_count || 0),
+      transfer_count: Number(row.transfer_count || 0),
+    });
+  }
+  return out.slice(0, 80);
+}
+
+async function loadCustomerCreditOrders(identity) {
+  const match = customerOrdersMatch(identity);
+  const orders = await queryAll(
+    `SELECT o.*, c.name AS captain_name, c.captain_number
+     FROM \`orders\` o
+     LEFT JOIN captains c ON c.id = o.captain_id
+     WHERE o.payment_type IN ('credit', 'transfer')
+       AND o.status != 'cancelled'
+       AND ${match.sql}
+     ORDER BY COALESCE(o.created_at, o.done_at, o.updated_at) ASC`,
+    match.params
+  );
+  if (!orders.length) return { orders: [], itemsByOrder: new Map() };
+
+  const placeholders = orders.map(() => '?').join(', ');
+  const itemRows = await queryAll(
+    `SELECT oi.order_id, oi.store_id, oi.store_name, oi.invoice_amount, oi.is_external
+     FROM order_items oi
+     WHERE oi.order_id IN (${placeholders})`,
+    orders.map((order) => order.id)
+  );
+  return { orders, itemsByOrder: groupItemsByOrderId(itemRows) };
+}
+
+async function loadCustomerVouchers(identity) {
+  await ensureCustomerVouchersTable();
+  const match = customerVouchersMatch(identity);
+  try {
+    return queryAll(
+      `SELECT * FROM customer_vouchers
+       WHERE ${match.sql}
+       ORDER BY COALESCE(voucher_date, created_at) ASC, created_at ASC`,
+      match.params
+    );
+  } catch {
+    return [];
+  }
+}
+
+function customerOrderAmount(order, items, discountsList) {
+  const summary = summarizePostedOrder(order, items, discountsList);
+  return pricingTransfersDebts(order, summary);
+}
+
+export async function getCustomerAccountStatement({
+  customer_id,
+  customer_name,
+  customer_phone,
+  period = 'month',
+  date,
+  from,
+  to,
+  mode = 'detailed',
+  include_opening = true,
+} = {}) {
+  const identity = await resolveCustomerIdentity({ customer_id, customer_name, customer_phone });
+  const range = getReportRange(period, date, from, to);
+  const { orders, itemsByOrder } = await loadCustomerCreditOrders(identity);
+  const vouchers = await loadCustomerVouchers(identity);
+  const discountsList = await getAllDiscountsCached();
+  const orderDisplayMap = await buildOrderDisplayNumberMap();
+
+  const events = [];
+  let openingBalance = 0;
+
+  const priorDebitCredit = { debit: 0, credit: 0 };
+  for (const order of orders) {
+    const orderDate = orderBusinessDateKey(order);
+    const amount = customerOrderAmount(order, itemsByOrder.get(order.id) || [], discountsList);
+    if (amount <= 0) continue;
+    if (orderDate && orderDate < range.from) {
+      priorDebitCredit.debit = num(priorDebitCredit.debit + amount);
+    }
+  }
+  for (const voucher of vouchers) {
+    const voucherDate = voucherDateKey(voucher);
+    const amount = num(voucher.amount);
+    if (amount <= 0) continue;
+    if (voucherDate && voucherDate < range.from) {
+      if (voucher.voucher_type === 'receipt') priorDebitCredit.credit = num(priorDebitCredit.credit + amount);
+      else priorDebitCredit.debit = num(priorDebitCredit.debit + amount);
+    }
+  }
+  openingBalance = applyBalanceChange(0, priorDebitCredit.debit, priorDebitCredit.credit);
+
+  if (include_opening) {
+    const openingDate = dayBeforeKey(range.from);
+    events.push({
+      sort_key: `${openingDate}T00:00:00.000|00`,
+      journal_date: openingDate,
+      reference_type: 'opening',
+      reference_id: '',
+      account_name: identity.name,
+      debit: openingBalance < 0 ? Math.abs(openingBalance) : 0,
+      credit: openingBalance >= 0 ? openingBalance : 0,
+      notes: openingBalance === 0
+        ? `رصيد سابق حتى ${openingDate} (صفر)`
+        : `رصيد سابق حتى ${openingDate}`,
+      is_opening: true,
+      preset_balance: openingBalance,
+    });
+  }
+
+  if (mode === 'summary') {
+    const byDate = new Map();
+    const bump = (dateKey, debit, credit) => {
+      const current = byDate.get(dateKey) || { debit: 0, credit: 0 };
+      current.debit = num(current.debit + debit);
+      current.credit = num(current.credit + credit);
+      byDate.set(dateKey, current);
+    };
+    for (const order of orders) {
+      const orderDate = orderBusinessDateKey(order);
+      if (!inDateRange(orderDate, range.from, range.to)) continue;
+      const amount = customerOrderAmount(order, itemsByOrder.get(order.id) || [], discountsList);
+      if (amount > 0) bump(orderDate, amount, 0);
+    }
+    for (const voucher of vouchers) {
+      const voucherDate = voucherDateKey(voucher);
+      if (!inDateRange(voucherDate, range.from, range.to)) continue;
+      const amount = num(voucher.amount);
+      if (amount <= 0) continue;
+      if (voucher.voucher_type === 'receipt') bump(voucherDate, 0, amount);
+      else bump(voucherDate, amount, 0);
+    }
+    for (const [journal_date, totals] of [...byDate.entries()].sort()) {
+      events.push({
+        sort_key: `${journal_date}T12:00:00.000|10`,
+        journal_date,
+        reference_type: 'order',
+        reference_id: '',
+        account_name: identity.name,
+        debit: totals.debit,
+        credit: totals.credit,
+        notes: `حركة يوم ${journal_date}`,
+      });
+    }
+  } else {
+    for (const order of orders) {
+      const orderDate = orderBusinessDateKey(order);
+      if (!inDateRange(orderDate, range.from, range.to)) continue;
+      const amount = customerOrderAmount(order, itemsByOrder.get(order.id) || [], discountsList);
+      if (amount <= 0) continue;
+      const paymentType = normalizePaymentType(order.payment_type);
+      const orderRef = String(orderDisplayMap.get(order.id) || '');
+      events.push({
+        sort_key: `${orderDate}T12:00:00.000|10|${orderRef}`,
+        journal_date: orderDate,
+        reference_type: paymentType === 'transfer' ? 'transfer' : 'credit',
+        reference_id: orderRef,
+        account_name: identity.name,
+        debit: amount,
+        credit: 0,
+        notes: `${PAYMENT_LABELS[paymentType] || paymentType} طلب #${orderRef}${order.captain_name ? ` — ${order.captain_name}` : ''}`,
+      });
+    }
+    for (const voucher of vouchers) {
+      const voucherDate = voucherDateKey(voucher);
+      if (!inDateRange(voucherDate, range.from, range.to)) continue;
+      const amount = num(voucher.amount);
+      if (amount <= 0) continue;
+      const isReceipt = voucher.voucher_type === 'receipt';
+      events.push({
+        sort_key: `${voucherDate}T10:00:00.000|30|${voucher.id}`,
+        journal_date: voucherDate,
+        reference_type: isReceipt ? 'receipt' : 'disbursement',
+        reference_id: voucher.id?.slice(0, 8) || '',
+        account_name: identity.name,
+        debit: isReceipt ? 0 : amount,
+        credit: isReceipt ? amount : 0,
+        notes: voucher.note || (isReceipt ? 'سند قبض' : 'سند صرف'),
+      });
+    }
+  }
+
+  events.sort((a, b) => String(a.sort_key).localeCompare(String(b.sort_key)));
+
+  let running = openingBalance;
+  const rows = [];
+  for (const event of events) {
+    if (event.is_opening) {
+      running = num(event.preset_balance);
+      rows.push(buildStatementRow({ ...event, balance: running }));
+      continue;
+    }
+    running = applyBalanceChange(running, event.debit, event.credit);
+    rows.push(buildStatementRow({ ...event, balance: running }));
+  }
+
+  const totalDebit = rows.reduce((sum, row) => sum + (row.is_opening ? 0 : num(row.debit)), 0);
+  const totalCredit = rows.reduce((sum, row) => sum + (row.is_opening ? 0 : num(row.credit)), 0);
+  const closingBalance = rows.length ? num(rows[rows.length - 1].balance) : openingBalance;
+
+  return {
+    success: true,
+    period,
+    from: range.from,
+    to: range.to,
+    mode,
+    customer: identity,
+    rows,
+    summary: {
+      opening_balance: openingBalance,
+      closing_balance: closingBalance,
+      closing_status: balanceStatus(closingBalance),
+      total_debit: num(totalDebit),
+      total_credit: num(totalCredit),
+      entries_count: rows.filter((r) => !r.is_opening).length,
+    },
+  };
+}
+
+export async function listCustomerVouchers(query = {}) {
+  const identity = customerIdentity(query);
+  if (!identity.id && !identity.name) {
+    await ensureCustomerVouchersTable();
+    try {
+      return queryAll('SELECT * FROM customer_vouchers ORDER BY COALESCE(voucher_date, created_at) DESC, created_at DESC');
+    } catch {
+      return [];
+    }
+  }
+  const rows = await loadCustomerVouchers(identity);
+  return rows.slice().reverse();
+}
+
+export async function createCustomerVoucher(payload = {}) {
+  const identity = await resolveCustomerIdentity(payload);
+  const type = payload.voucher_type === 'receipt' ? 'receipt' : 'disbursement';
+  const amt = num(payload.amount);
+  if (amt <= 0) throw new Error('المبلغ يجب أن يكون أكبر من صفر');
+
+  await ensureCustomerVouchersTable();
+  const id = uuid();
+  const dateKey = normalizeSalesDate(payload.voucher_date);
+  await execute(
+    `INSERT INTO customer_vouchers
+      (id, customer_id, customer_name, customer_phone, voucher_type, amount, note, voucher_date)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [id, identity.id || null, identity.name, identity.phone, type, amt, String(payload.note || '').trim(), dateKey]
+  );
+  return queryOne('SELECT * FROM customer_vouchers WHERE id = ?', [id]);
+}
+
+export async function updateCustomerVoucher(voucherId, payload = {}) {
+  await ensureCustomerVouchersTable();
+  const existing = await queryOne('SELECT * FROM customer_vouchers WHERE id = ?', [voucherId]);
+  if (!existing) throw new Error('السند غير موجود');
+
+  const identity = await resolveCustomerIdentity({
+    customer_id: payload.customer_id ?? existing.customer_id,
+    customer_name: payload.customer_name ?? existing.customer_name,
+    customer_phone: payload.customer_phone ?? existing.customer_phone,
+  });
+  const type = payload.voucher_type
+    ? (payload.voucher_type === 'receipt' ? 'receipt' : 'disbursement')
+    : existing.voucher_type;
+  const amt = payload.amount != null ? num(payload.amount) : num(existing.amount);
+  if (amt <= 0) throw new Error('المبلغ يجب أن يكون أكبر من صفر');
+  const dateKey = payload.voucher_date ? normalizeSalesDate(payload.voucher_date) : voucherDateKey(existing);
+  const note = payload.note != null ? String(payload.note).trim() : (existing.note || '');
+
+  await execute(
+    `UPDATE customer_vouchers
+     SET customer_id = ?, customer_name = ?, customer_phone = ?, voucher_type = ?, amount = ?, note = ?, voucher_date = ?
+     WHERE id = ?`,
+    [identity.id || null, identity.name, identity.phone, type, amt, note, dateKey, voucherId]
+  );
+  return queryOne('SELECT * FROM customer_vouchers WHERE id = ?', [voucherId]);
+}
+
+export async function deleteCustomerVoucher(voucherId) {
+  await ensureCustomerVouchersTable();
+  const existing = await queryOne('SELECT * FROM customer_vouchers WHERE id = ?', [voucherId]);
+  if (!existing) throw new Error('السند غير موجود');
+  await execute('DELETE FROM customer_vouchers WHERE id = ?', [voucherId]);
+  return { ok: true };
 }
