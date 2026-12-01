@@ -10,8 +10,11 @@ function num(v) {
 
 function toDateKey(value) {
   if (!value) return '';
+  if (value instanceof Date && !Number.isNaN(value.getTime())) return yemenDateKey(value);
   const raw = String(value);
   if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
+  const isoDate = raw.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (isoDate && !/[zZ]|[+-]\d{2}:?\d{2}$/.test(raw)) return isoDate[1];
   const d = new Date(raw.includes('T') ? raw : raw.replace(' ', 'T'));
   if (Number.isNaN(d.getTime())) return raw.slice(0, 10);
   return yemenDateKey(d);
@@ -512,6 +515,8 @@ function normalizeSalesDate(value) {
 
 function normalizePaymentType(value) {
   const key = String(value || '').trim().toLowerCase();
+  if (['transfer', 'حوالة', 'حواله'].includes(key)) return 'transfer';
+  if (['credit', 'آجل', 'اجل'].includes(key)) return 'credit';
   return ['cash', 'transfer', 'credit'].includes(key) ? key : 'cash';
 }
 
@@ -2235,44 +2240,44 @@ function customerIdentity({ customer_id, customer_name, customer_phone, id, name
   };
 }
 
-function customerOrdersMatch(identity) {
+const CREDIT_PAYMENT_SQL = `(
+  LOWER(TRIM(o.payment_type)) IN ('credit', 'transfer')
+  OR o.payment_type IN ('آجل', 'اجل', 'حوالة', 'حواله')
+)`;
+
+function identityMatchClauses(identity, { idCol, nameCol, phoneCol }) {
+  const clauses = [];
+  const params = [];
   if (identity.id) {
-    return {
-      sql: '(o.customer_id = ? OR ((o.customer_id IS NULL OR o.customer_id = \'\') AND o.customer_name = ?))',
-      params: [identity.id, identity.name],
-    };
+    clauses.push(`${idCol} = ?`);
+    params.push(identity.id);
   }
-  if (!identity.name) throw new Error('العميل مطلوب');
+  if (identity.name) {
+    clauses.push(`TRIM(${nameCol}) = ?`);
+    params.push(identity.name);
+  }
   if (identity.phone) {
-    return {
-      sql: '((o.customer_id IS NULL OR o.customer_id = \'\') AND o.customer_name = ? AND (o.customer_phone = ? OR o.customer_phone IS NULL OR o.customer_phone = \'\'))',
-      params: [identity.name, identity.phone],
-    };
+    clauses.push(`TRIM(${phoneCol}) = ?`);
+    params.push(identity.phone);
   }
-  return {
-    sql: '((o.customer_id IS NULL OR o.customer_id = \'\') AND o.customer_name = ?)',
-    params: [identity.name],
-  };
+  if (!clauses.length) throw new Error('العميل مطلوب');
+  return { sql: `(${clauses.join(' OR ')})`, params };
+}
+
+function customerOrdersMatch(identity) {
+  return identityMatchClauses(identity, {
+    idCol: 'o.customer_id',
+    nameCol: 'o.customer_name',
+    phoneCol: 'o.customer_phone',
+  });
 }
 
 function customerVouchersMatch(identity) {
-  if (identity.id) {
-    return {
-      sql: '(customer_id = ? OR ((customer_id IS NULL OR customer_id = \'\') AND customer_name = ?))',
-      params: [identity.id, identity.name],
-    };
-  }
-  if (!identity.name) throw new Error('العميل مطلوب');
-  if (identity.phone) {
-    return {
-      sql: '((customer_id IS NULL OR customer_id = \'\') AND customer_name = ? AND (customer_phone = ? OR customer_phone IS NULL OR customer_phone = \'\'))',
-      params: [identity.name, identity.phone],
-    };
-  }
-  return {
-    sql: '((customer_id IS NULL OR customer_id = \'\') AND customer_name = ?)',
-    params: [identity.name],
-  };
+  return identityMatchClauses(identity, {
+    idCol: 'customer_id',
+    nameCol: 'customer_name',
+    phoneCol: 'customer_phone',
+  });
 }
 
 async function resolveCustomerIdentity(payload = {}) {
@@ -2301,7 +2306,7 @@ export async function searchCreditCustomers(q = '') {
         SUM(CASE WHEN o.payment_type = 'transfer' THEN 1 ELSE 0 END) AS transfer_count
      FROM \`orders\` o
      LEFT JOIN customers c ON c.id = o.customer_id
-     WHERE o.payment_type IN ('credit', 'transfer')
+     WHERE ${CREDIT_PAYMENT_SQL}
        AND o.status != 'cancelled'
        AND (? = 0 OR COALESCE(c.name, o.customer_name, '') LIKE ? OR COALESCE(c.phone, o.customer_phone, '') LIKE ?)
      GROUP BY COALESCE(NULLIF(c.id, ''), NULLIF(o.customer_id, ''), ''),
@@ -2358,7 +2363,7 @@ async function loadCustomerCreditOrders(identity) {
     `SELECT o.*, c.name AS captain_name, c.captain_number
      FROM \`orders\` o
      LEFT JOIN captains c ON c.id = o.captain_id
-     WHERE o.payment_type IN ('credit', 'transfer')
+     WHERE ${CREDIT_PAYMENT_SQL}
        AND o.status != 'cancelled'
        AND ${match.sql}
      ORDER BY COALESCE(o.created_at, o.done_at, o.updated_at) ASC`,
@@ -2393,7 +2398,9 @@ async function loadCustomerVouchers(identity) {
 
 function customerOrderAmount(order, items, discountsList) {
   const summary = summarizePostedOrder(order, items, discountsList);
-  return pricingTransfersDebts(order, summary);
+  const priced = pricingTransfersDebts(order, summary);
+  if (priced > 0) return priced;
+  return num(num(summary.grand_total) || num(order.delivery_fee));
 }
 
 export async function getCustomerAccountStatement({
@@ -2421,7 +2428,6 @@ export async function getCustomerAccountStatement({
   for (const order of orders) {
     const orderDate = orderBusinessDateKey(order);
     const amount = customerOrderAmount(order, itemsByOrder.get(order.id) || [], discountsList);
-    if (amount <= 0) continue;
     if (orderDate && orderDate < range.from) {
       priorDebitCredit.debit = num(priorDebitCredit.debit + amount);
     }
@@ -2467,7 +2473,7 @@ export async function getCustomerAccountStatement({
       const orderDate = orderBusinessDateKey(order);
       if (!inDateRange(orderDate, range.from, range.to)) continue;
       const amount = customerOrderAmount(order, itemsByOrder.get(order.id) || [], discountsList);
-      if (amount > 0) bump(orderDate, amount, 0);
+      bump(orderDate, amount, 0);
     }
     for (const voucher of vouchers) {
       const voucherDate = voucherDateKey(voucher);
@@ -2494,8 +2500,9 @@ export async function getCustomerAccountStatement({
       const orderDate = orderBusinessDateKey(order);
       if (!inDateRange(orderDate, range.from, range.to)) continue;
       const amount = customerOrderAmount(order, itemsByOrder.get(order.id) || [], discountsList);
-      if (amount <= 0) continue;
-      const paymentType = normalizePaymentType(order.payment_type);
+      const paymentType = normalizePaymentType(order.payment_type) === 'cash'
+        ? 'credit'
+        : normalizePaymentType(order.payment_type);
       const orderRef = String(orderDisplayMap.get(order.id) || '');
       events.push({
         sort_key: `${orderDate}T12:00:00.000|10|${orderRef}`,
