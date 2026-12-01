@@ -111,8 +111,11 @@ function normalizePaymentType(v) {
 function toOrderSalesDate(order) {
   const raw = order?.business_date || order?.created_at || order?.done_at || order?.updated_at;
   if (!raw) return '';
+  if (raw instanceof Date && !Number.isNaN(raw.getTime())) return yemenDateKey(raw);
   const value = String(raw);
   if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+  const isoDate = value.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (isoDate && !/[zZ]|[+-]\d{2}:?\d{2}$/.test(value)) return isoDate[1];
   const d = new Date(value.includes('T') ? value : value.replace(' ', 'T'));
   if (Number.isNaN(d.getTime())) return value.slice(0, 10);
   return yemenDateKey(d);
@@ -450,6 +453,12 @@ export async function createOrder(payload) {
       customerName: customer.name,
       addressText: orderAddress,
     });
+  }
+
+  if (requestedStatus === 'done' && requestedCaptainId) {
+    const full = await queryOne('SELECT * FROM `orders` WHERE id = ?', [orderId]);
+    const [enriched] = await attachItems([full]);
+    await postCompletedOrderFinance(enriched);
   }
 
   const rows = await listOrders({});

@@ -390,17 +390,12 @@ export async function getCaptainFinance(captainId, { period, date, from, to, sal
   let previous_balance = null;
 
   if (normalizedSalesDate) {
+    await postUnpostedDoneOrders(captainId, normalizedSalesDate);
+    await reconcileCaptainDayFinance(captainId, normalizedSalesDate);
     let posting = await queryOne(
       'SELECT * FROM finance_invoice_postings WHERE captain_id = ? AND sales_date = ?',
       [captainId, normalizedSalesDate]
     );
-    if (posting) {
-      await reconcileCaptainDayFinance(captainId, normalizedSalesDate);
-      posting = await queryOne(
-        'SELECT * FROM finance_invoice_postings WHERE captain_id = ? AND sales_date = ?',
-        [captainId, normalizedSalesDate]
-      );
-    }
     await cleanupDuplicateManualInvoices(captainId, normalizedSalesDate);
     total_invoices = await syncInvoicePostingTotal(captainId, normalizedSalesDate);
     invoices = await getCaptainInvoices(captainId, normalizedSalesDate);
@@ -481,6 +476,8 @@ export async function saveCaptainFinance(captainId, data) {
 
   await getCaptainFinanceRow(captainId);
 
+  await postUnpostedDoneOrders(captainId, sales_date);
+
   if (Array.isArray(data.invoices)) {
     await execute(
       "DELETE FROM captain_store_invoices WHERE captain_id = ? AND sales_date = ? AND (order_id IS NULL OR order_id = '')",
@@ -505,11 +502,12 @@ export async function saveCaptainFinance(captainId, data) {
     );
   }
 
+  await reconcileCaptainDayFinance(captainId, sales_date);
   return getCaptainFinance(captainId, { sales_date });
 }
 
 function normalizeSalesDate(value) {
-  const key = String(value || yemenDateKey()).slice(0, 10);
+  const key = toDateKey(value) || yemenDateKey();
   return /^\d{4}-\d{2}-\d{2}$/.test(key) ? key : yemenDateKey();
 }
 
@@ -630,6 +628,15 @@ async function computeStoreInvoiceLinesFromOrders(captainId, salesDate) {
 }
 
 async function replaceOrderInvoiceLinesForDay(captainId, salesDate, lines) {
+  const orderIds = [...new Set(lines.map((line) => line.order_id).filter(Boolean))];
+  if (orderIds.length) {
+    const placeholders = orderIds.map(() => '?').join(', ');
+    await execute(
+      `DELETE FROM captain_store_invoices
+       WHERE captain_id = ? AND order_id IN (${placeholders})`,
+      [captainId, ...orderIds]
+    );
+  }
   await execute(
     "DELETE FROM captain_store_invoices WHERE captain_id = ? AND sales_date = ? AND order_id IS NOT NULL AND order_id != ''",
     [captainId, salesDate]
@@ -762,6 +769,30 @@ export async function reconcileCaptainDayFinance(captainId, salesDate) {
   };
 }
 
+export async function postUnpostedDoneOrders(captainId = null, salesDate = null) {
+  const params = [];
+  let sql = `
+    SELECT * FROM \`orders\`
+    WHERE status = 'done'
+      AND captain_id IS NOT NULL AND captain_id != ''
+      AND (finance_posted_at IS NULL OR finance_posted_at = '')
+  `;
+  if (captainId) {
+    sql += ' AND captain_id = ?';
+    params.push(captainId);
+  }
+  const orders = await queryAll(sql, params);
+  for (const order of orders) {
+    if (salesDate && orderBusinessDateKey(order) !== salesDate) continue;
+    const items = await queryAll('SELECT * FROM order_items WHERE order_id = ?', [order.id]);
+    try {
+      await postCompletedOrderFinance({ ...order, items });
+    } catch (err) {
+      console.warn('⚠️ post unposted order failed:', order.id, err.message);
+    }
+  }
+}
+
 export async function postCompletedOrderFinance(order) {
   if (!order?.captain_id) throw new Error('الكابتن غير موجود للطلب');
   if (order.finance_posted_at) {
@@ -769,7 +800,7 @@ export async function postCompletedOrderFinance(order) {
   }
 
   const captainId = order.captain_id;
-  const salesDate = normalizeSalesDate(orderBusinessDateRaw(order));
+  const salesDate = orderBusinessDateKey(order) || normalizeSalesDate(orderBusinessDateRaw(order));
   const orderDate = orderBusinessDateRaw(order);
   const discountsList = await getAllDiscountsCached();
   const { storeMap, deliveryPercent } = pickDiscountsForDate(discountsList, orderDate);
@@ -1539,6 +1570,8 @@ export async function getCaptainAccountStatement({
     [captain_id]
   );
   if (!captain) throw new Error('الكابتن غير موجود');
+
+  await postUnpostedDoneOrders(captain_id);
 
   // إعادة احتساب أيام الفترة حسب يوم إنشاء الطلب (وليس يوم الإكمال)
   const datesToReconcile = new Set(
